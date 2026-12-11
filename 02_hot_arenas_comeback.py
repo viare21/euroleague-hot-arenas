@@ -49,14 +49,20 @@ pbp = pd.read_csv(
 # 2. RECONSTRUCT THE SCORE ALONG EACH GAME
 # ============================================================
 
-pbp['quarter_order'] = pbp['quarter'].map(QUARTER_ORDER)
-pbp = pbp.sort_values(['game_id', 'quarter_order', 'number_of_play']).reset_index(drop=True)
 
-# Forward-fill scores within each game (non-scoring plays do not update points_a/points_b)
-pbp[['points_a', 'points_b']] = pbp.groupby('game_id')[['points_a', 'points_b']].ffill()
-pbp[['points_a', 'points_b']] = pbp[['points_a', 'points_b']].fillna(0)
+def running_score(d, col):
+    """Forward-fill a score column within each game (non-scoring plays do not
+    update points_a/points_b); plays before the first basket are 0."""
+    return d.groupby('game_id')[col].ffill().fillna(0)
 
-pbp['deficit_home'] = pbp['points_a'] - pbp['points_b']
+
+pbp = (pbp
+       .assign(quarter_order=lambda d: d['quarter'].map(QUARTER_ORDER))
+       .sort_values(['game_id', 'quarter_order', 'number_of_play'])
+       .reset_index(drop=True)
+       .assign(points_a=lambda d: running_score(d, 'points_a'),
+               points_b=lambda d: running_score(d, 'points_b'))
+       .assign(deficit_home=lambda d: d['points_a'] - d['points_b']))
 
 # ============================================================
 # 2.1 DATA QUALITY CHECKS ON THE RECONSTRUCTED SCORE
@@ -70,8 +76,9 @@ print("\n=== Check 2: coverage ===")
 print(f"Games in the header: {header['game_id'].nunique()} | games in the play-by-play: {pbp['game_id'].nunique()}")
 
 print("\n=== Check 3: reconstructed final score vs official final score ===")
-last_play = pbp.groupby('game_id').tail(1).set_index('game_id')[['points_a', 'points_b']]
-final_check = header.set_index('game_id')[['score_a', 'score_b']].join(last_play, how='inner')
+final_check = (header
+               .set_index('game_id')[['score_a', 'score_b']]
+               .join(pbp.groupby('game_id').tail(1).set_index('game_id')[['points_a', 'points_b']], how='inner'))
 score_mismatch = (final_check['score_a'] != final_check['points_a']) | (final_check['score_b'] != final_check['points_b'])
 print(f"Games with a different final score: {score_mismatch.sum()} of {len(final_check)} ({score_mismatch.mean() * 100:.1f}%)")
 
@@ -107,31 +114,31 @@ def analyze_game_full(group):
     })
 
 print("\nProcessing all EuroLeague games, this may take a few seconds...")
-league_results = pbp.groupby('game_id')[['deficit_home']].apply(analyze_game_full).reset_index()
+league_results = (pbp
+                  .groupby('game_id')[['deficit_home']]
+                  .apply(analyze_game_full)
+                  .reset_index()
+                  .merge(header[['game_id', 'season_code', 'team_id_a', 'team_id_b']], on='game_id', how='left'))
 print("Done.")
-
-league_results = league_results.merge(
-    header[['game_id', 'season_code', 'team_id_a', 'team_id_b']],
-    on='game_id',
-    how='left'
-)
 
 # ============================================================
 # 4. RESHAPE TO LONG FORMAT (one row per team per game, with venue)
 # Team A is the home team.
 # ============================================================
 
-home_side = league_results[['game_id', 'team_id_a', 'worst_deficit_home', 'comeback_home']].rename(
-    columns={'team_id_a': 'team_id', 'worst_deficit_home': 'worst_deficit', 'comeback_home': 'comeback'}
-)
-home_side['venue'] = 'Home'
 
-away_side = league_results[['game_id', 'team_id_b', 'worst_deficit_away', 'comeback_away']].rename(
-    columns={'team_id_b': 'team_id', 'worst_deficit_away': 'worst_deficit', 'comeback_away': 'comeback'}
-)
-away_side['venue'] = 'Away'
+def one_side(d, team_col, side, venue):
+    """One row per game for one team: its id, worst deficit, comeback flag and venue."""
+    return (d[['game_id', team_col, f'worst_deficit_{side}', f'comeback_{side}']]
+            .rename(columns={team_col: 'team_id',
+                             f'worst_deficit_{side}': 'worst_deficit',
+                             f'comeback_{side}': 'comeback'})
+            .assign(venue=venue))
 
-team_long = pd.concat([home_side, away_side], ignore_index=True)
+
+team_long = pd.concat([one_side(league_results, 'team_id_a', 'home', 'Home'),
+                       one_side(league_results, 'team_id_b', 'away', 'Away')],
+                      ignore_index=True)
 
 # ============================================================
 # 5. COMEBACK RATE, PER TEAM, PER VENUE, WITH 95% INTERVALS
@@ -141,16 +148,15 @@ team_long = pd.concat([home_side, away_side], ignore_index=True)
 
 def summarize(df, by):
     out = df.groupby(by)['comeback'].agg(['sum', 'count']).reset_index()
-    out['comeback_rate_pct'] = out['sum'] / out['count'] * 100
     lo, hi = proportion_confint(out['sum'], out['count'], alpha=0.05, method='wilson')
-    out['ci_low'] = lo * 100
-    out['ci_high'] = hi * 100
-    return out
+    return out.assign(comeback_rate_pct=lambda d: d['sum'] / d['count'] * 100,
+                      ci_low=lo * 100,
+                      ci_high=hi * 100)
 
-big_deficit = team_long[team_long['worst_deficit'] <= DEFICIT_THRESHOLD].copy()
+big_deficit = team_long.query("worst_deficit <= @DEFICIT_THRESHOLD")
+hot_deficit = big_deficit.query("team_id in @HOT_ARENA_TEAMS")
 
 league_summary = summarize(big_deficit, 'venue').set_index('venue')
-hot_deficit = big_deficit[big_deficit['team_id'].isin(HOT_ARENA_TEAMS)]
 hot_summary = summarize(hot_deficit, ['team_id', 'venue'])
 
 print("\n=== League average (all teams, 15+ point deficit) ===")
@@ -159,10 +165,10 @@ print("\n=== Hot arena teams ===")
 print(hot_summary.round(1))
 
 # Robustness: same rates without games that have an inconsistent score path
-clean_deficit = big_deficit[~big_deficit['game_id'].isin(flagged_games)]
+clean_deficit = big_deficit.query("game_id not in @flagged_games")
 print("\n=== Robustness: league and hot arena rates without the flagged games ===")
 print(summarize(clean_deficit, 'venue').round(1))
-print(summarize(clean_deficit[clean_deficit['team_id'].isin(HOT_ARENA_TEAMS)], ['team_id', 'venue']).round(1))
+print(summarize(clean_deficit.query("team_id in @HOT_ARENA_TEAMS"), ['team_id', 'venue']).round(1))
 
 # ============================================================
 # 6. HOME MINUS AWAY GAP, WITH BOOTSTRAP INTERVALS
@@ -185,29 +191,32 @@ def gap_with_interval(home_flags, away_flags):
     lo, hi = np.percentile(draws, [2.5, 97.5])
     return point, lo, hi
 
-league_gap = gap_with_interval(
-    big_deficit.loc[big_deficit['venue'] == 'Home', 'comeback'],
-    big_deficit.loc[big_deficit['venue'] == 'Away', 'comeback']
-)
+
+def flags(df, venue):
+    """Comeback flags (True/False) of one venue."""
+    return df.query("venue == @venue")['comeback']
+
+
+league_gap = gap_with_interval(flags(big_deficit, 'Home'), flags(big_deficit, 'Away'))
 print(f"\nLeague home minus away gap: {league_gap[0]:+.1f} points, 95% interval [{league_gap[1]:+.1f}, {league_gap[2]:+.1f}]")
 
-gap_rows = []
-for team in HOT_ARENA_TEAMS:
-    t = hot_deficit[hot_deficit['team_id'] == team]
-    home_f = t.loc[t['venue'] == 'Home', 'comeback']
-    away_f = t.loc[t['venue'] == 'Away', 'comeback']
+
+def team_gap(team):
+    """Home minus away gap for one team, with bootstrap interval and Fisher's exact test."""
+    t = hot_deficit.query("team_id == @team")
+    home_f, away_f = flags(t, 'Home'), flags(t, 'Away')
     point, lo, hi = gap_with_interval(home_f, away_f)
 
     # Fisher's exact test on the 2x2 table (home/away by comeback yes/no)
     table = [[home_f.sum(), len(home_f) - home_f.sum()], [away_f.sum(), len(away_f) - away_f.sum()]]
     _, p_value = fisher_exact(table)
 
-    gap_rows.append({
-        'team': TEAM_NAMES[team], 'home_games': len(home_f), 'away_games': len(away_f),
-        'gap': point, 'gap_low': lo, 'gap_high': hi, 'fisher_p': p_value
-    })
+    return {'team': TEAM_NAMES[team], 'home_games': len(home_f), 'away_games': len(away_f),
+            'gap': point, 'gap_low': lo, 'gap_high': hi, 'fisher_p': p_value}
 
-gap_table = pd.DataFrame(gap_rows).set_index('team')
+
+# The teams are processed in a fixed order, so the bootstrap draws are reproducible
+gap_table = pd.DataFrame([team_gap(team) for team in HOT_ARENA_TEAMS]).set_index('team')
 print("\n=== Home minus away gap in comeback rate, per team (points) ===")
 print(gap_table.round(3))
 
@@ -217,12 +226,17 @@ print(gap_table.round(3))
 
 print("\n=== Season coverage per team (seasons with games in the dataset) ===")
 print(f"League: {header['season_code'].nunique()} seasons, {header['season_code'].min()} to {header['season_code'].max()}")
-seasons_per_team = {}
+
+# Every season in which a team played at least one game, home or away
+team_seasons = (pd.concat([header[['team_id_a', 'season_code']].rename(columns={'team_id_a': 'team_id'}),
+                           header[['team_id_b', 'season_code']].rename(columns={'team_id_b': 'team_id'})])
+                .query("team_id in @HOT_ARENA_TEAMS")
+                .groupby('team_id')['season_code']
+                .agg(lambda s: sorted(s.unique())))
+
+seasons_per_team = team_seasons.str.len().to_dict()
 for team in HOT_ARENA_TEAMS:
-    team_seasons = sorted(set(header.loc[header['team_id_a'] == team, 'season_code'])
-                          | set(header.loc[header['team_id_b'] == team, 'season_code']))
-    seasons_per_team[team] = len(team_seasons)
-    print(f"{team}: {len(team_seasons)} seasons, {team_seasons}")
+    print(f"{team}: {seasons_per_team[team]} seasons, {team_seasons[team]}")
 
 # ============================================================
 # 8. PLOT: HOT ARENA TEAMS vs LEAGUE AVERAGE, HOME/AWAY (light palette)
@@ -235,8 +249,10 @@ TEXT_COLOR = '#16233F'    # titles, labels, ticks
 BAR_COLOR = '#3E8E4F'     # green
 LEAGUE_COLOR = '#C6564F'  # coral
 
-home_order = (hot_summary[hot_summary['venue'] == 'Home']
-              .sort_values('comeback_rate_pct', ascending=False)['team_id'].tolist())
+home_order = (hot_summary
+              .query("venue == 'Home'")
+              .sort_values('comeback_rate_pct', ascending=False)['team_id']
+              .tolist())
 ordered_labels = [f"{TEAM_NAMES[t]}\n({seasons_per_team[t]} seasons)" for t in home_order]
 
 fig, axes = plt.subplots(1, 2, figsize=(14, 7))
@@ -244,7 +260,10 @@ fig.patch.set_facecolor(BG_COLOR)
 
 for ax, venue_label in zip(axes, ['Home', 'Away']):
     ax.set_facecolor(BG_COLOR)
-    sub = hot_summary[hot_summary['venue'] == venue_label].set_index('team_id').loc[home_order]
+    sub = (hot_summary
+           .query("venue == @venue_label")
+           .set_index('team_id')
+           .loc[home_order])
     league_val = league_summary.loc[venue_label, 'comeback_rate_pct']
 
     x = np.arange(len(home_order))
