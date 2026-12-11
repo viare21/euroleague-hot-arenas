@@ -20,6 +20,17 @@ DATA_DIR = os.path.join(BASE_DIR, "..", "csv_euroleague")
 IMAGES_DIR = os.path.join(BASE_DIR, "images")
 os.makedirs(IMAGES_DIR, exist_ok=True)
 
+# Every table printed below is also kept here and written to one Excel file at the end,
+# one sheet per table (a bit like tabout in Stata)
+TABLES = {}
+
+
+def keep(name, table):
+    """Store a printed table under a sheet name (max 31 characters) and return it unchanged."""
+    TABLES[name] = table
+    return table
+
+
 QUARTER_ORDER = {'q1': 1, 'q2': 2, 'q3': 3, 'q4': 4, 'extra_time': 5}
 DEFICIT_THRESHOLD = -15
 HOT_ARENA_TEAMS = ['PAN', 'PAR', 'RED', 'BAS', 'ZAL']
@@ -69,7 +80,7 @@ pbp = (pbp
 # ============================================================
 
 print("=== Check 1: quarter labels ===")
-print(pbp['quarter'].value_counts(dropna=False))
+print(keep('quarter_labels', pbp['quarter'].value_counts(dropna=False)))
 print(f"Plays with an unrecognised quarter label: {pbp['quarter_order'].isna().sum()}")
 
 print("\n=== Check 2: coverage ===")
@@ -160,15 +171,15 @@ league_summary = summarize(big_deficit, 'venue').set_index('venue')
 hot_summary = summarize(hot_deficit, ['team_id', 'venue'])
 
 print("\n=== League average (all teams, 15+ point deficit) ===")
-print(league_summary.round(1))
+print(keep('league_summary', league_summary.round(1)))
 print("\n=== Hot arena teams ===")
-print(hot_summary.round(1))
+print(keep('hot_arenas_summary', hot_summary.round(1)))
 
 # Robustness: same rates without games that have an inconsistent score path
 clean_deficit = big_deficit.query("game_id not in @flagged_games")
 print("\n=== Robustness: league and hot arena rates without the flagged games ===")
-print(summarize(clean_deficit, 'venue').round(1))
-print(summarize(clean_deficit.query("team_id in @HOT_ARENA_TEAMS"), ['team_id', 'venue']).round(1))
+print(keep('robust_league', summarize(clean_deficit, 'venue').round(1)))
+print(keep('robust_hot_arenas', summarize(clean_deficit.query("team_id in @HOT_ARENA_TEAMS"), ['team_id', 'venue']).round(1)))
 
 # ============================================================
 # 6. HOME MINUS AWAY GAP, WITH BOOTSTRAP INTERVALS
@@ -218,7 +229,7 @@ def team_gap(team):
 # The teams are processed in a fixed order, so the bootstrap draws are reproducible
 gap_table = pd.DataFrame([team_gap(team) for team in HOT_ARENA_TEAMS]).set_index('team')
 print("\n=== Home minus away gap in comeback rate, per team (points) ===")
-print(gap_table.round(3))
+print(keep('home_away_gap', gap_table.round(3)))
 
 # ============================================================
 # 7. SEASON COVERAGE CHECK (sample comparability across teams)
@@ -296,3 +307,12 @@ fig.suptitle('Comeback rate after a 15+ point deficit, "hot arena" teams vs Euro
 plt.tight_layout()
 plt.savefig(os.path.join(IMAGES_DIR, 'hot_arenas_comeback_rate.png'), dpi=150, facecolor=fig.get_facecolor(), pad_inches=0.3, bbox_inches='tight')
 plt.show()
+
+# ============================================================
+# EXPORT: ALL PRINTED TABLES TO EXCEL, ONE SHEET PER TABLE
+# ============================================================
+
+with pd.ExcelWriter(os.path.join(BASE_DIR, "hot_arenas_tables.xlsx")) as xl:
+    for name, table in TABLES.items():
+        table.to_excel(xl, sheet_name=name)
+print(f"\nTables saved to hot_arenas_tables.xlsx ({len(TABLES)} sheets)")
